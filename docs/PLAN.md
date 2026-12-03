@@ -2,6 +2,9 @@
 
 Status: **design agreed, not built**. Open questions are listed at the end.
 
+Decisions (2026-12-04): own accounts for the team only · missed videos go back into the pool, never auto-skipped ·
+posting times are set per time zone, reminders follow the phone's time zone · subdomain · login screen in the app.
+
 ## 1. What it does
 
 1. **Import:** picks up new videos + captions that Omnisense saved in R2.
@@ -41,8 +44,8 @@ nanopost-scheduler-api.service      uvicorn scheduler.main:app --port 8010 --wor
 nanopost-scheduler-worker.service   python -m scheduler.worker
 ```
 
-Exposed through the existing nginx, for example `https://nanopost.xyz/scheduler/` → `127.0.0.1:8010`
-(or a subdomain; to decide).
+Exposed through the existing nginx on a **subdomain**, e.g. `https://scheduler.nanopost.xyz` → `127.0.0.1:8010`
+(exact name to confirm).
 
 ## 4. Omnisense → R2 contract
 
@@ -67,17 +70,19 @@ devices      id, user_id, name, token_id UNIQUE, created_at, last_seen_at, revok
 videos       id, r2_key UNIQUE, content_hash UNIQUE, size_bytes, duration_sec,
              title, caption, hashtags JSONB, source ('omnisense'), status, imported_at
              status: new | assigned | shared | skipped
-slots        id, weekday (0=Mon…6=Sun), local_time ('18:00'), is_active
-             default: Mon–Fri 18:00, Sat 12:00, Sun off · timezone Europe/Warsaw
-posts        id, video_id UNIQUE, slot_at (UTC), assignee_id, status, shared_at,
+slots        id, weekday (0=Mon…6=Sun), local_time ('18:00'), timezone (IANA, e.g. 'America/New_York'),
+             label (e.g. 'US evening'), is_active
+posts        id, video_id, slot_at (UTC), slot_timezone, assignee_id, status, shared_at,
              assigned_at, updated_at
              status: scheduled | shared | skipped | missed
+             UNIQUE (video_id) WHERE status IN ('scheduled','shared')   -- partial index
 post_shares  id, post_id, platform, post_url, views, likes, stats_updated_at
              UNIQUE (post_id, platform) · one row per platform
 events       id, at, user_id, post_id, action, detail JSONB      (audit log)
 ```
 
-`posts.video_id UNIQUE` means a video can only ever be in one post.
+The partial unique index means a video can have only **one active post** (scheduled or shared) at a time.
+A missed post stays in the table as history (it counts as "missed" in the report) and the video gets a new post later.
 
 ## 6. No duplicates, no repeats
 
@@ -85,7 +90,7 @@ events       id, at, user_id, post_id, action, detail JSONB      (audit log)
 |---|---|
 | Same file imported twice | `videos.r2_key UNIQUE` + `INSERT … ON CONFLICT DO NOTHING` |
 | Omnisense re-uploads the same video with a new name | `videos.content_hash UNIQUE` (SHA-256 of the file) |
-| A video assigned to two slots | `posts.video_id UNIQUE` |
+| A video assigned to two slots | partial unique index on `posts.video_id` for active posts |
 | Two jobs running at once | Postgres advisory lock per job (`pg_try_advisory_lock`) |
 | Shared video shown again | `shared` / `skipped` are final; the API only returns `scheduled` posts as to-do |
 | DB lost or reset | shared videos are moved to `shared/YYYY-MM/` in R2; the importer only scans `incoming/` |
@@ -107,10 +112,24 @@ events       id, at, user_id, post_id, action, detail JSONB      (audit log)
    3. still tied → alphabetical.
 4. Insert the `posts` row (`scheduled`) and set the video to `assigned`, in one transaction.
 
+Videos that came back from a missed post are taken **before** fresh ones (they are the oldest), so they get the next free slot.
+
 Same rule as `TurnAssigner.swift` in the app. Example: 6 videos in a month → 3 Emin, 3 Huseyn.
 
-**Missed check (every 10 min)**: a `scheduled` post more than N hours past its slot becomes `missed`
-(the action afterwards is an open question).
+**Missed check (every 10 min)**: a `scheduled` post more than N hours past its slot (default 6 h) becomes `missed`,
+and its video goes **back into the pool** (`videos.status = new`). A video is **never skipped automatically**;
+only a person can skip it from the app.
+
+## 7b. Time zones
+
+- Each slot is defined in the time zone of the **audience** we post for, e.g. `18:00 America/New_York`
+  or `18:00 Europe/Warsaw`. Several slots in different zones can exist side by side.
+- The scheduler converts every slot to an exact UTC moment (`zoneinfo`, so daylight saving is handled)
+  and stores `slot_at` in UTC plus the slot's `slot_timezone`.
+- The phone shows and reminds in **its own time zone**, whatever it is set to. Example: slot
+  `18:00 America/New_York` → Emin's phone in Baku reminds at 03:00 (next day), Huseyn's in Warsaw at 00:00.
+- The app shows both: "18:00 New York · 03:00 your time", so it is clear which audience the time is for.
+- "This month" for the turn balance is counted in the slot's time zone.
 
 ## 8. API (`/api/v1`)
 
@@ -121,7 +140,7 @@ These match what the app's `APIPostService.swift` already calls.
 |---|---|---|
 | POST | `/auth/login` | `{email, password, device_name}` → device token (long-lived JWT) |
 | GET | `/mobile/people` | `id, name, color_hex` |
-| GET | `/mobile/posts?from=&to=` | posts in range, each with a **presigned R2 `video_url`** (valid ~1 h) |
+| GET | `/mobile/posts?from=&to=` | posts in range, each with `slot_timezone` and a **presigned R2 `video_url`** (valid ~1 h) |
 | POST | `/mobile/posts/{id}/shared` | `{shares: [{platform, post_url}], shared_at}` → `shared`, moves the R2 file |
 | POST | `/mobile/posts/{id}/reassign` | `{person_id}` |
 | POST | `/mobile/posts/{id}/skip` | → `skipped` |
@@ -133,10 +152,8 @@ These match what the app's `APIPostService.swift` already calls.
 
 - No sign-up. Accounts are created on the server:
   `python -m scheduler.cli create-user --name Emin --email … --color 1F6FEB`
-- The app gets a token in one of two ways:
-  1. **Login screen in the app** (email + password) → `/auth/login` → token saved in the iPhone Keychain, or
-  2. `python -m scheduler.cli create-token --user emin` prints the token **and a QR code in the terminal**;
-     the app scans it in Settings (no web dashboard needed).
+- The app has a simple **login screen** (email + password) → `/auth/login` → token saved in the iPhone Keychain.
+  No QR pairing.
 - Tokens are JWTs with a `token_id` that is checked against `devices`, so a lost phone can be revoked
   (`cli revoke-device`).
 
@@ -159,9 +176,14 @@ Each phase is a separate PR. Nothing goes to the VPS until phase 7.
 
 ## 12. Open questions
 
-- R2: bucket name + API token (read/write on that bucket only).
-- Omnisense: can it write `incoming/<id>.mp4` + `<id>.json` as above, or what does it produce today?
-- Missed videos: back into the pool (new slot) or skipped?
-- Slots: are Mon–Fri 18:00 / Sat 12:00 / Sun off right?
-- URL: `nanopost.xyz/scheduler/` or a subdomain?
-- App login: login screen, QR from the CLI, or both?
+- R2: bucket name + API token. **Still being set up.**
+- Omnisense: output format (`incoming/<id>.mp4` + `<id>.json`?). **Still being set up.**
+- Which slots and time zones to start with (e.g. 18:00 Europe/Warsaw, 18:00 America/New_York?).
+- Exact subdomain name.
+- How many hours after the slot a post counts as missed (default 6 h).
+
+## 13. Changes needed in the iOS app
+
+- Login screen (email + password) instead of pasting a token.
+- Show the slot time zone next to the local time ("18:00 New York · 03:00 your time").
+- Missed posts: offer "Mark as shared" only while still scheduled; after the missed check the video comes back as a new post.
